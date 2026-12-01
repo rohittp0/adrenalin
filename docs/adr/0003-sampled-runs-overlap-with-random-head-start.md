@@ -38,3 +38,11 @@ unchanged complete Inventory with the same target preserves the cohort; changing
 the Inventory or target recomputes the design using the saved seed. Unknown
 accounts remain unknown rather than inferred from post-selection outcomes.
 No population Coverage score or 95% stopping claim is emitted for this mode.
+
+## Revision: copy read from the listing stays exploratory
+
+A text Creative's listing already carries its copy in the `overlay=` of its `content.js` URL, so Export fills it
+for Creatives outside the Copy sample at no request cost. Those reads are `sample_role` exploratory with no weight,
+exactly like other reads outside the design: they are applied after Ads account inference and never change the
+design, the weights or the representative counts. Only text Creatives carry an overlay, so these reads are not a
+random subset of the Inventory; counting them as sample reads would bias every weighted figure.

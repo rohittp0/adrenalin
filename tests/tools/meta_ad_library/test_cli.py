@@ -72,3 +72,53 @@ def test_doc_not_found_is_one_clear_message(monkeypatch, capsys, tmp_path, make_
     captured = capsys.readouterr()
     lines = [line for line in (captured.out + captured.err).splitlines() if line.strip()]
     assert lines == [f"error: {api.DOC_NOT_FOUND}"]
+
+
+def test_cli_input_file_runs_each_page_with_its_flags(monkeypatch, tmp_path):
+    seen = capture(monkeypatch)
+    f = tmp_path / "pages.csv"
+    f.write_text("page,status,start,end\n"
+                 f"{PAGE_ID},,,\n"
+                 "https://www.facebook.com/ads/library/?view_all_page_id=42,all,2026-01-01,2026-01-31\n")
+    assert main(["meta-ad-library", "--input", str(f), "--status", "active", "--days", "7", "--eu-reach"]) == 0
+    assert [(o.page_id, o.status, o.eu_reach) for o in seen] == [(PAGE_ID, "active", True), ("42", "all", True)]
+    assert seen[0].start is not None and (str(seen[1].start), str(seen[1].end)) == ("2026-01-01", "2026-01-31")
+
+
+def test_cli_input_file_checks_every_page_before_running(monkeypatch, tmp_path, capsys):
+    seen = capture(monkeypatch)
+    f = tmp_path / "pages.csv"
+    f.write_text(f"page\n{PAGE_ID}\nhttps://www.facebook.com/makemytrip\n")
+    with pytest.raises(SystemExit) as e:
+        main(["meta-ad-library", "--input", str(f)])
+    assert e.value.code == 2 and seen == []
+    assert "row 3" in capsys.readouterr().err
+
+
+def test_cli_input_file_runs_real_scrapes_one_after_another(monkeypatch, tmp_path, make_session, capsys):
+    sessions = []
+
+    def fresh(*a, **k):
+        sessions.append(make_session(FakeMeta({None: page("search_page.json")})))
+        return sessions[-1]
+
+    monkeypatch.setattr(api, "make_session", fresh)
+    f = tmp_path / "pages.csv"
+    f.write_text("page\n111\n222\n")
+    out = tmp_path / "o"
+    assert main(["meta-ad-library", "--input", str(f), "--out", str(out)]) == 0
+    assert len(sessions) == 2  # one session per row, each closed by its own scrape
+    csvs = sorted(out.glob("meta-ad-library/*/runs/*/ads.csv"))
+    assert [p.parts[-4].rsplit("-", 1)[-1] for p in csvs] == ["111", "222"]
+    assert "row 2 111: ok" in capsys.readouterr().err
+
+
+def test_cli_input_file_stops_at_a_block(monkeypatch, tmp_path, make_session, capsys):
+    made = []
+    monkeypatch.setattr(api, "make_session",
+                        lambda *a, **k: made.append(1) or make_session(FakeMeta({}, blocked=True)))
+    f = tmp_path / "pages.csv"
+    f.write_text("page\n111\n222\n")
+    assert main(["meta-ad-library", "--input", str(f), "--out", str(tmp_path / "o")]) == 2
+    err = capsys.readouterr().err
+    assert len(made) == 1 and "row 3 222: not run" in err

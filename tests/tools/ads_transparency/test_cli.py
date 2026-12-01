@@ -146,3 +146,21 @@ def test_cli_pending_countries_exit_3(monkeypatch, capsys):
     capture(monkeypatch, ScrapeResult(Path("out/x/ads.csv"), 3, None, {}, 0, countries_pending=3))
     assert main(["ads-transparency", "AR1"]) == 3
     assert "3 Creatives still need Shown countries; rerun the same command to continue" in capsys.readouterr().err
+
+
+def test_cli_input_file_runs_each_advertiser_with_its_flags(monkeypatch, tmp_path):
+    seen = capture(monkeypatch)
+    f = tmp_path / "advertisers.csv"
+    f.write_text("advertiser_id,region,no-countries,phase\nAR1,,,\nAR2,AE,yes,1.5\n")
+    assert main(["ads-transparency", "--input", str(f), "--region", "IN", "--days", "7"]) == 0
+    assert [(o.advertiser_id, o.region, o.countries, o.phase) for o in seen] == [
+        ("AR1", "IN", True, None), ("AR2", "AE", False, 1.5)]
+
+
+def test_cli_input_file_rejects_bad_phase_before_running(monkeypatch, tmp_path, capsys):
+    seen = capture(monkeypatch)
+    f = tmp_path / "advertisers.csv"
+    f.write_text("advertiser_id,phase\nAR1,1\nAR2,-1\n")
+    with pytest.raises(SystemExit):
+        main(["ads-transparency", "--input", str(f)])
+    assert seen == [] and "row 3" in capsys.readouterr().err

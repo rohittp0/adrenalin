@@ -42,6 +42,17 @@ _Avoid_: Account (unqualified), Advertiser
 **Ad group**:
 The group inside an Ads account that a Creative belongs to. Exposed only on `content.js` Previews, never inferred. Transparency shows too few per Ad group to count Creatives per Ad group: Lascade's Hotels70 search has about 3 ads per Ad group, while Transparency suggested 1.
 
+**Ad ID**:
+Google Ads' own numeric ID of the ad behind a Creative (e.g. `826469526922`), exposed as `creativeId` in its `content.js` Preview URLs and checked against Lascade's own account. Google issues ad IDs from one global sequence, so a higher Ad ID was created later, and ads created together (one Editor or API upload) have nearly consecutive Ad IDs. Image-only (`simgad`) Creatives have none. Unrelated to the `CR…` creative ID, which carries no information.
+
+**Campaign cluster**:
+Ad groups of one Ads account whose IDs lie close together (under 1,000 apart), and so were most likely created in the same campaign: checked on Lascade's own account, 98% of such neighbours share a campaign. It over-splits (one campaign can be several clusters, e.g. ad groups added later), so it says "same campaign", never how many campaigns there are.
+_Avoid_: Campaign (it is an inference, not Google's campaign)
+
+**Upload batch**:
+Creatives of one Ads account whose Ad IDs lie close together, i.e. created in one upload. Most batches start showing within a week of each other and span several Ad groups.
+_Avoid_: Launch (a batch is when ads were created, not when they first showed)
+
 **Format**:
 The Creative's kind as Google classifies it: Text, Image or Video.
 _Avoid_: Ad type (except as the CSV column label)
@@ -75,7 +86,7 @@ _Avoid_: Sample (unqualified)
 A legacy field containing one minus the singleton fraction of countable Messages in novelty mode. Because those reads are adaptively selected, it is a repetition diagnostic, not a validated population Coverage estimate or percentage of distinct Messages discovered. Representative sampling leaves Coverage unset and stops after its saved design is processed.
 
 **Copy status**:
-What happened to a Creative's copy in a run: `read`; `not_sampled` (in the Inventory but outside the Copy sample); `pending` (chosen for the sample but not read yet); `no_copy` (the Preview carries no ad text, as with most video and app-install ads; expected, not an error); `preview_broken` (every Variation is a Broken Preview); `unreadable` (the Preview's format isn't understood, OCR and Codex both failed, or reading failed on every retry). A read that failed but will be retried on the next run stays `pending`.
+What happened to a Creative's copy in a run: `read`; `not_sampled` (in the Inventory but outside the Copy sample); `pending` (chosen for the sample but not read yet); `no_copy` (the Preview carries no ad text, as with most video and app-install ads; expected, not an error); `preview_broken` (every Variation is a Broken Preview); `unreadable` (the Preview's format isn't understood, OCR and Codex both failed, or reading failed on every retry). A read that failed but will be retried on the next run stays `pending`. A Creative outside the Copy sample whose listing already carries its copy (a text ad's `content.js` URL) is `read` from the listing at no cost, but is exploratory: it has no sample weight and is never counted as part of the representative sample.
 _Avoid_: Blank copy (as a catch-all)
 
 ### Meta Ad Library
@@ -107,6 +118,13 @@ _Avoid_: Stopped (as if every stopped Creative were listed)
 For a Meta Creative delivered in the EU (or the UK), the reach Meta publishes: total reach, and reach by country, age and gender, with the payer and beneficiary. It is the only reach figure Meta publishes for commercial ads (the Meta counterpart of a Shown country's impression range). It comes from the Creative's detail, one extra request per Creative, so it is fetched only on request (`--eu-reach`).
 _Avoid_: Impressions, audience size
 
+**Operator**:
+The business behind Meta Creatives, known only through the payer Meta publishes with EU reach: each payer is one Operator, and the Pages it pays on are its Pages. A Page can have several Operators (Hotel Direct Finder: Decoronic LLC on 179 Creatives, others on the rest); payers sharing a Page stay separate Operators, since merging them would chain a rented or agency-run Page into one network. Shared campaign-name tokens, media files or landing domains are listed as links between Pages but never make two Pages one Operator (affiliates share partner domains and bought images; each buyer names campaigns its own way). A Page with no payer known has no Operator yet.
+_Avoid_: Advertiser (for Meta), network, owner
+
+**Campaign name**:
+The name of the Meta campaign that served a Creative, as it appears in its landing URL's tracking parameters (`trafficSource`, `utm_source`, `utm_campaign`), where Meta fills it in from the `{{campaign.name}}` placeholder. Each buyer has its own naming scheme (`PRA_CHT_MAL_USA`, `3_Kes_DHF_Homepage`), so names are compared within a Page, not decoded across Pages. A URL that still shows the placeholder gives no name.
+
 ## Relationships
 
 - An **Advertiser** has many **Creatives** (Google)
@@ -115,6 +133,7 @@ _Avoid_: Impressions, audience size
 - Each **Variation** has exactly one **Preview**
 - A Google query is one **Advertiser** × one **Region** × one **Shown period**
 - A **Page** has many **Creatives**; a Meta query is one **Page** × one **Region** × one **Shown period**
+- An **Operator** pays on one or more **Pages**; a **Page** has zero or more **Operators** (none until its payers are fetched)
 - A Meta **Creative** belongs to at most one **Collation group**, and has one or more **Variations** (several only for DCO); a **Variation** has zero or more **Cards**
 
 ## Example dialogue

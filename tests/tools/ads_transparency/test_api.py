@@ -1027,7 +1027,7 @@ def test_infer_accounts_only_when_website_maps_to_one_account():
 
 def test_scrape_rows_have_status_and_account_columns(tmp_path):
     res = run_scrape(tmp_path, FakeGoogle())
-    assert CSV_FIELDS[-6:] == ("copy_status", "sample_weight", "sample_role", "ads_account_id", "ads_account_source", "ad_group_id")
+    assert CSV_FIELDS[-14:-8] == ("copy_status", "sample_weight", "sample_role", "ads_account_id", "ads_account_source", "ad_group_id")
     with res.csv_path.open(encoding="utf-8") as f:
         assert tuple(next(csv.reader(f)))[-5:] == CSV_FIELDS[-5:]
     rows = read_rows(res)
@@ -1857,3 +1857,175 @@ def test_progress_counts_variations_as_copy_not_inventory(tmp_path):
         assert bars[1].count(q.counts()) == (0, 2)
     finally:
         q.close()
+
+
+# -- listing copy, overlay assets, Ad IDs, Campaign clusters and Upload batches -------------------------------------
+
+NEW_COLUMNS = ("ad_id", "first_shown_at", "last_shown_at", "campaign_cluster", "upload_batch", "promotion", "prices",
+               "business_name")
+OVERLAY_ACCOUNT = "5550001"
+# the content_text.js sitelinks the overlay also carries; its last one is the promotion's rendering
+TEXT_SITELINKS = ["Apart Hotel por Semana", "Aparthotel para Larga Estancia", "Hoteles Baratos", "Hoteles Familiares",
+                  "Ofertas de Hoy", "Última Hora", "Cancelación Gratuita", "Hoteles de Lujo"]
+
+
+def _overlay_ad_data():
+    from .test_overlay import msg, price
+    return msg(*[(4, msg((1, s))) for s in TEXT_SITELINKS],
+               (55, msg((1, "en reservas de hotel"), (2, "Up to"), (3, 70_000_000))),
+               (60, msg((1, price("Hoteles 5*", "Lujo", "EUR", 99_000_000, 6)), (2, 1))),
+               (131, msg((2, msg((1, "Hotels70"))))))
+
+
+def overlay_page():
+    """The fixture page with every other Creative turned into a Text Creative whose content.js Preview carries an
+    overlay (one Ads account, so its group is large enough to leave Creatives out of the Copy sample). Ad group and
+    Ad IDs come in two runs far apart. The overlay's website (lascade.com) is the one OCR reads from the image
+    Creatives, which expose no account: listing copy must not let them infer one."""
+    from .test_overlay import overlay_url
+    page = single_page()
+    for i, c in enumerate(page["1"]):
+        if i % 2:
+            continue
+        c["4"] = 1
+        c["3"] = {"1": {"4": overlay_url(headline=f"Listing headline {i}", description=f"Listing description {i}",
+                                          visurl="www.lascade.com/hotels", ad_data=_overlay_ad_data(),
+                                          account=OVERLAY_ACCOUNT, ad_group=str((10_000 if i < 20 else 50_000) + i),
+                                          creative=str((700_000 if i < 20 else 900_000) + i * 10))}}
+    return page
+
+
+def test_new_columns_are_last_in_order():
+    assert CSV_FIELDS[-len(NEW_COLUMNS):] == NEW_COLUMNS
+
+
+def test_rows_carry_ad_id_and_shown_timestamps(tmp_path):
+    rows = read_rows(run_scrape(tmp_path, FakeGoogle()))
+    js = [r for r in rows if "content.js" in r["preview_url"]]
+    assert js and all(r["ad_id"] and f"creativeId={r['ad_id']}&" in r["preview_url"] for r in js)
+    assert all(not r["ad_id"] for r in rows if "content.js" not in r["preview_url"])
+    first = next(c for c in SEARCH["1"] if c["2"] == rows[0]["creative_id"])
+    from datetime import datetime, timezone
+    want = datetime.fromtimestamp(int(first["6"]["1"]), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert rows[0]["first_shown_at"] == want and rows[0]["first_shown_at"].startswith(rows[0]["first_shown"])
+    assert all(r["first_shown_at"] and r["last_shown_at"] for r in rows)
+
+
+def test_runs_listed_before_shown_timestamps_export_them_blank(tmp_path):
+    fake = FakeGoogle()
+    run_scrape(tmp_path, fake)
+    q = WorkQueue(run_dir(tmp_path) / "state.sqlite3")
+    for it in q.items("fetch"):
+        q.put("fetch", it.key, {k: v for k, v in it.payload.items() if not k.endswith("_at")}, update_payload=True)
+    q.close()
+    rows = read_rows(run_scrape(tmp_path, fake, stage="export"))
+    assert rows and all(r["first_shown_at"] == r["last_shown_at"] == "" and r["first_shown"] for r in rows)
+
+
+def _export_comparison(tmp_path, monkeypatch, **opts):
+    """Export one run with listing copy and once without it: (rows, summary) each."""
+    fake = FakeGoogle(search=lambda req: overlay_page())
+    run_scrape(tmp_path, fake, **opts)
+    with_listing = run_scrape(tmp_path, fake, stage="export", **opts)
+    rows, summary = read_rows(with_listing), summary_of(with_listing)
+    monkeypatch.setattr(api, "listing_copy", lambda overlay: None)
+    without = run_scrape(tmp_path, fake, stage="export", **opts)
+    return (rows, summary), (read_rows(without), summary_of(without))
+
+
+@pytest.mark.parametrize("mode", ["stratified", "novelty"])
+def test_listing_copy_fills_not_sampled_rows_without_changing_the_sample(tmp_path, monkeypatch, small_limits, mode):
+    opts = {"sampling_mode": mode, "max_ads": 10} if mode == "stratified" else {"sampling_mode": mode}
+    (rows, summary), (base_rows, base_summary) = _export_comparison(tmp_path, monkeypatch, **opts)
+    listed = [r for r in rows if r["extraction_method"] == "listing"]
+    assert listed and not any(r["extraction_method"] == "listing" for r in base_rows)
+    before = {(r["creative_id"], r["variation"]): r for r in base_rows}
+    for r in listed:
+        b = before[(r["creative_id"], r["variation"])]
+        assert b["copy_status"] == "not_sampled" and not b["headline"]
+        n = int(r["headline"].rsplit(" ", 1)[1])
+        assert (r["headline"], r["description"]) == (f"Listing headline {n}", f"Listing description {n}")
+        assert (r["display_url"], r["website"]) == ("www.lascade.com/hotels", "lascade.com")
+        assert (r["copy_status"], r["sample_role"], r["sample_weight"]) == ("read", "exploratory", "")
+    # every row that was not listing copy is unchanged
+    for r in rows:
+        if r["extraction_method"] != "listing":
+            assert r == before[(r["creative_id"], r["variation"])]
+    # the Copy sample, its weights and the Ads account inference are unchanged
+    assert [(r["sample_weight"], r["ads_account_id"], r["ads_account_source"]) for r in rows] == \
+        [(r["sample_weight"], r["ads_account_id"], r["ads_account_source"]) for r in base_rows]
+    assert any(r["copy_status"] == "read" and r["website"] == "lascade.com" and not r["ads_account_id"]
+               for r in rows)  # image rows: lascade.com maps to the overlay's account only through listing copy
+    for k in ("representative_sample", "coverage", "sampling", "groups", "listed", "listing_complete"):
+        assert summary[k] == base_summary[k], k
+    if mode == "novelty":
+        assert summary["coverage"] is not None
+    else:
+        assert summary["representative_sample"]["selected"] > 0
+    assert summary["copy_status"]["read"] == base_summary["copy_status"]["read"] + len(listed)
+
+
+def test_listing_copy_never_touches_sampled_rows(tmp_path, small_limits):
+    fake = FakeGoogle(search=lambda req: overlay_page())
+    rows = read_rows(run_scrape(tmp_path, fake, sampling_mode="stratified", max_ads=10))
+    assert all(r["sample_role"] != "representative" for r in rows if r["extraction_method"] == "listing")
+    assert all(r["extraction_method"] == "content_js" for r in rows
+               if r["sample_role"] == "representative" and "overlay=" in r["preview_url"])
+
+
+def test_overlay_assets_fill_promotion_prices_and_business_and_leave_sitelinks(tmp_path, small_limits):
+    fake = FakeGoogle(search=lambda req: overlay_page())
+    rows = read_rows(run_scrape(tmp_path, fake, sampling_mode="stratified", max_ads=10))
+    with_overlay = [r for r in rows if f"obfuscatedCustomerId={OVERLAY_ACCOUNT}&" in r["preview_url"]]
+    assert {r["extraction_method"] for r in with_overlay} == {"content_js", "listing"}
+    for r in with_overlay:
+        assert r["promotion"] == "Up to 70% off: en reservas de hotel"
+        assert r["prices"] == "Hoteles 5* (Lujo): from EUR 99/night"
+        assert r["business_name"] == "Hotels70"
+    read = [r for r in with_overlay if r["extraction_method"] == "content_js"]
+    assert read and all(r["sitelinks"] == " | ".join(TEXT_SITELINKS) for r in read)
+    assert all(not r["promotion"] and not r["prices"] for r in rows if "overlay=" not in r["preview_url"])
+    # without promotion or price assets the content.js sitelinks stay as read
+    plain = read_rows(run_scrape(tmp_path / "plain", FakeGoogle()))
+    t = next(r for r in plain if r["brand"] == "Hotels70" and not r["promotion"] and not r["prices"])
+    assert t["sitelinks"].endswith("Hasta 70% de descuento en en reservas de hotel")
+
+
+def test_campaign_clusters_and_upload_batches_split_on_gaps_per_account(tmp_path, small_limits):
+    fake = FakeGoogle(search=lambda req: overlay_page())
+    rows = read_rows(run_scrape(tmp_path, fake, sampling_mode="stratified", max_ads=10))
+    mine = [r for r in rows if r["ads_account_id"] == OVERLAY_ACCOUNT and r["ad_group_id"]]
+    assert {r["campaign_cluster"] for r in mine} == {"10000", "50020"}
+    assert all(r["campaign_cluster"] == ("10000" if int(r["ad_group_id"]) < 50_000 else "50020") for r in mine)
+    assert {r["upload_batch"] for r in mine} == {"700000", "900200"}
+    assert all(not r["campaign_cluster"] for r in rows if not r["ad_group_id"])
+    assert all(not r["upload_batch"] for r in rows if not r["ad_id"])
+
+
+def test_assign_clusters_rules():
+    rows = [{"ads_account_id": a, "ad_group_id": g} for a, g in [
+        ("A", "100"), ("A", "500"), ("A", "1499"), ("A", "2499"), ("A", "2500"), ("A", "500"), ("B", "1600"),  # 1000 apart splits
+        ("", "1700"), ("", "99999"), ("A", ""), ("A", "x12")]]
+    api.assign_clusters(rows, "ad_group_id", "campaign_cluster")
+    assert [r["campaign_cluster"] for r in rows] == [
+        "100", "100", "100", "2499", "2499", "100", "1600", "1700", "99999", "", ""]
+
+
+def test_stage_export_needs_no_network_even_without_the_name_cache(tmp_path):
+    fake = FakeGoogle()
+    first = read_rows(run_scrape(tmp_path, fake))
+    (tmp_path / ".cache/advertisers.json").unlink()
+
+    def offline(method, url, **kw):
+        raise AssertionError(f"export made a request: {method} {url}")
+
+    rows = read_rows(run_scrape(tmp_path, None, session=make_session(tmp_path, offline), stage="export"))
+    assert rows == first
+
+
+def test_stage_export_without_an_earlier_run_fails_without_network(tmp_path):
+    def offline(method, url, **kw):
+        raise AssertionError(f"export made a request: {method} {url}")
+
+    with pytest.raises(ValueError, match="no earlier run"):
+        run_scrape(tmp_path, None, session=make_session(tmp_path, offline), stage="export")

@@ -86,6 +86,12 @@ def _text(value: Any) -> str:
     return value
 
 
+def _url(value: Any) -> str:
+    """A URL field, kept as given: a `{{campaign.name}}` in a landing URL's tracking parameters is not Template
+    copy, and blanking it would lose the URL."""
+    return value if isinstance(value, str) else ""
+
+
 def _first(*values: Any) -> str:
     for value in values:
         if text := _text(value):
@@ -111,22 +117,24 @@ def _card(raw: dict) -> Card:
     return Card(
         title=_text(raw.get("title")),
         body=_text(raw.get("body")),
-        link_url=_text(raw.get("link_url")),
+        link_url=_url(raw.get("link_url")),
         link_description=_text(raw.get("link_description")),
         image_url=_first(raw.get("original_image_url"), raw.get("resized_image_url")),
         video_url=_first(raw.get("video_hd_url"), raw.get("video_sd_url")),
     )
 
 
-def _dco_variation(raw: dict) -> Variation:
+def _dco_variation(raw: dict, snapshot: dict) -> Variation:
+    """A DCO card as a Variation. Caption, CTA and link fall back to the snapshot's when the card has none (Meta
+    often leaves a DCO card's caption empty)."""
     card = _card(raw)
     return Variation(
         body=card.body,
         title=card.title,
         link_description=card.link_description,
-        caption=_text(raw.get("caption")),
-        cta_text=_text(raw.get("cta_text")),
-        link_url=card.link_url,
+        caption=_first(raw.get("caption"), snapshot.get("caption")),
+        cta_text=_first(raw.get("cta_text"), snapshot.get("cta_text")),
+        link_url=card.link_url or _url(snapshot.get("link_url")),
         image_urls=(card.image_url,) if card.image_url else (),
         video_urls=(card.video_url,) if card.video_url else (),
         video_preview_urls=_urls([raw], "video_preview_image_url"),
@@ -143,7 +151,7 @@ def _top_level_variation(snapshot: dict, cards: tuple[Card, ...]) -> Variation:
         link_description=_text(snapshot.get("link_description")),
         caption=_text(snapshot.get("caption")),
         cta_text=_text(snapshot.get("cta_text")),
-        link_url=_text(snapshot.get("link_url")),
+        link_url=_url(snapshot.get("link_url")),
         image_urls=_urls(snapshot.get("images"), "original_image_url", "resized_image_url"),
         video_urls=_urls(videos, "video_hd_url", "video_sd_url"),
         video_preview_urls=_urls(videos, "video_preview_image_url"),
@@ -155,7 +163,7 @@ def _variations(snapshot: dict) -> tuple[Variation, ...]:
     fmt = snapshot.get("display_format")
     raw_cards = [c for c in snapshot.get("cards") or [] if isinstance(c, dict)]
     if raw_cards and fmt == "DCO":
-        return tuple(_dco_variation(c) for c in raw_cards)
+        return tuple(_dco_variation(c, snapshot) for c in raw_cards)
     if raw_cards and fmt in _CARD_FORMATS:
         return (_top_level_variation(snapshot, tuple(_card(c) for c in raw_cards)),)
     return (_top_level_variation(snapshot, ()),)

@@ -1,10 +1,12 @@
 import csv
+import hashlib
 import json
 import logging
 from datetime import date, timedelta
 
 import pytest
 
+from adrenalin.tools.meta_ad_library import api
 from adrenalin.tools.meta_ad_library.api import (
     CSV_FIELDS,
     EU_COUNTRIES,
@@ -278,3 +280,133 @@ def test_page_without_a_name_uses_its_id(tmp_path, make_session):
     empty["data"]["ad_library_main"]["search_results_connection"]["edges"] = []
     res, _ = run(tmp_path, make_session, {None: json.dumps(empty)})
     assert res.csv_path.parents[2].name == PAGE_ID
+
+
+# -- landing columns, media hashes, Collation counts, offline export ------------------
+
+JPEG_HASH = hashlib.sha256(b"\xff\xd8JPEG").hexdigest()[:16]  # FakeMeta serves these bytes for every media file
+
+
+def edited(edit) -> str:
+    """search_page.json (the last page) with `edit(raw_creative)` applied to every Creative."""
+    data = json.loads(page("search_page.json"))
+    for edge in data["data"]["ad_library_main"]["search_results_connection"]["edges"]:
+        for raw in edge["node"]["collated_results"]:
+            edit(raw)
+    return json.dumps(data)
+
+
+def test_landing_columns_are_the_last_four():
+    # another tool reads these by name
+    assert CSV_FIELDS[-4:] == ["campaign_name", "destination", "landing_domain", "media_hash"]
+
+
+def test_landing_columns_per_row(tmp_path, make_session):
+    tracked = "https://www.SmartStayFinder.com/?destination=Vienna,%20Austria&trafficSource=PRA_CHT_MAL_USA"
+
+    def edit(raw):
+        s = raw["snapshot"]
+        if raw["ad_archive_id"] == "957368130682307":  # IMAGE
+            s["link_url"] = tracked
+        if raw["ad_archive_id"] == "1843761969975749":  # IMAGE, link wiped by Meta: the caption names the domain
+            s["link_url"], s["caption"] = "", "MYSTICALTRIP.COM"
+        if raw["ad_archive_id"] == DCO_ID:  # each DCO Variation has its own link
+            for i, card in enumerate(s["cards"]):
+                card["link_url"] = f"https://x.com/?q=City{i}&utm_campaign={{{{campaign.name}}}}&utm_source=Camp{i}"
+
+    res, _ = run(tmp_path, make_session, {None: edited(edit)}, variations=True)
+    rows = {(r["library_id"], r["variation"]): r for r in read(res)}
+    r = rows["957368130682307", "1"]
+    assert (r["link_url"], r["campaign_name"], r["destination"], r["landing_domain"]) == (
+        tracked, "PRA_CHT_MAL_USA", "Vienna, Austria", "smartstayfinder.com")
+    r = rows["1843761969975749", "1"]
+    assert (r["campaign_name"], r["destination"], r["landing_domain"]) == ("", "", "mysticaltrip.com")
+    assert [(rows[DCO_ID, n]["campaign_name"], rows[DCO_ID, n]["destination"]) for n in ("1", "2")] == [
+        ("Camp0", "City0"), ("Camp1", "City1")]
+    assert rows[DCO_ID, "1"]["landing_domain"] == "x.com"
+    assert rows["1407726987542949", "1"]["landing_domain"] == "play.google.com"
+
+
+def test_media_hash_follows_image_files(tmp_path, make_session):
+    res, _ = run(tmp_path, make_session, {None: page("search_page.json")})
+    ent = res.csv_path.parents[2]
+    with_files = [r for r in read(res) if r["image_files"]]
+    assert with_files
+    for r in with_files:
+        files = r["image_files"].split(" | ")
+        assert r["media_hash"].split(" | ") == [JPEG_HASH] * len(files)
+    assert all(r["media_hash"] == "" for r in read(res) if not r["image_files"])
+
+    # a file gone from disk leaves its slot blank, so hashes stay aligned with image_files
+    multi = next(r for r in with_files if len(r["image_files"].split(" | ")) > 1)
+    first = multi["image_files"].split(" | ")[0]
+    (ent / first).unlink()
+    res = scrape(MetaOptions(PAGE_ID, out=tmp_path / "out", stage="export"), session=make_session(FakeMeta({})))
+    row = next(r for r in read(res) if r["library_id"] == multi["library_id"])
+    hashes = row["media_hash"].split(" | ")
+    assert hashes[0] == "" and set(hashes[1:]) == {JPEG_HASH} and len(hashes) == len(row["image_files"].split(" | "))
+    for f in ent.glob("images/*.jpg"):
+        f.unlink()
+    res = scrape(MetaOptions(PAGE_ID, out=tmp_path / "out", stage="export"), session=make_session(FakeMeta({})))
+    assert all(r["media_hash"] == "" for r in read(res))  # no file on disk: blank, not " | "
+
+
+def test_collation_count_reaches_every_member(tmp_path, make_session):
+    """Meta sets the count on the group's first member only: every row of the group gets the group's count."""
+    def edit(raw):
+        if raw["ad_archive_id"] in ("957368130682307", "1843761969975749", "4524073181140202"):
+            raw["collation_id"] = "777"
+            raw["collation_count"] = 3 if raw["ad_archive_id"] == "1843761969975749" else None
+
+    res, _ = run(tmp_path, make_session, {None: edited(edit)}, variations=True)
+    rows = read(res)
+    assert sorted(r["collation_count"] for r in rows if r["collation_id"] == "777") == ["3", "3", "3"]
+    assert {r["collation_count"] for r in rows if r["library_id"] == "1407726987542949"} == {"2"}
+    assert all(r["collation_count"] == "" for r in rows if not r["collation_id"])
+
+
+def test_stage_export_needs_no_session_and_no_page_lookup(tmp_path, make_session, monkeypatch):
+    first, _ = run(tmp_path, make_session)
+    (tmp_path / "out" / ".cache" / "meta_pages.json").unlink()  # e.g. a run folder copied to another out/
+
+    def no_session(*a, **kw):
+        raise AssertionError("export must not open a session")
+
+    monkeypatch.setattr(api, "make_session", no_session)
+    res = scrape(MetaOptions(PAGE_ID, out=tmp_path / "out", stage="export"))
+    assert res.csv_path == first.csv_path and res.rows == 40 and res.listing_complete
+
+
+def test_stage_export_of_an_unknown_page_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "make_session", lambda *a, **kw: pytest.fail("export must not open a session"))
+    with pytest.raises(ValueError, match="no earlier run"):
+        scrape(MetaOptions(PAGE_ID, out=tmp_path / "out", stage="export"))
+    assert not (tmp_path / "out" / "meta-ad-library").exists()
+
+
+def test_relist_rewrites_the_stored_creative_of_done_rows(tmp_path, make_session):
+    """The queue stores parsed Creatives: a relist is what brings a fixed parse into an existing run. It rewrites
+    every listed row's Creative, done rows included, without downloading their media again."""
+    res = scrape_on(tmp_path, make_session, FakeMeta({None: page("search_page.json")}), DAY)
+    assert not any(r["destination"] for r in read(res))
+
+    def edit(raw):
+        raw["snapshot"]["link_url"] = "https://new.example/?destination=Oslo"
+
+    relist = FakeMeta({None: edited(edit)})
+    res = scrape_on(tmp_path, make_session, relist, DAY + timedelta(days=1))
+    assert relist.requests == [GRAPHQL_URL]  # page 1 only: no media request for the done rows
+    rows = read(res)
+    assert len(rows) == 10 and {r["destination"] for r in rows if r["display_format"] != "DCO"} == {"Oslo"}
+
+
+def test_closed_period_is_relisted_once_after_it_ends(tmp_path, make_session):
+    """A Shown period that ended is listed again once, on the first run after a listing on or before its end;
+    then never (until media URLs expire)."""
+    kw = {"start": DAY - timedelta(days=25), "end": DAY}
+    counts = []
+    for day in (DAY, DAY + timedelta(days=1), DAY + timedelta(days=2), DAY + timedelta(days=9)):
+        fake = FakeMeta({None: page("search_page.json")})
+        scrape_on(tmp_path, make_session, fake, day, **kw)
+        counts.append(fake.requests.count(GRAPHQL_URL))
+    assert counts == [2, 1, 0, 0]  # the first run also looks up the Page name

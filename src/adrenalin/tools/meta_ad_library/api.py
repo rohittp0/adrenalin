@@ -1,6 +1,7 @@
 """Public API of the meta-ad-library tool: `scrape()` one Facebook Page x Region x Shown period to CSV."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -20,6 +21,7 @@ from adrenalin.common.progress import run_progress, stage_bar
 from adrenalin.common.runlog import run_log
 from adrenalin.tools.meta_ad_library.client import MetaClient, MetaQuery, country_code
 from adrenalin.tools.meta_ad_library.hosts import HOSTS
+from adrenalin.tools.meta_ad_library.landing import campaign_name, destination, landing_domain
 from adrenalin.tools.meta_ad_library.parse import DocNotFound
 from adrenalin.tools.meta_ad_library.stages import (
     FATAL,
@@ -39,6 +41,8 @@ CSV_FIELDS = [
     "start_date", "end_date", "platforms", "collation_id", "collation_count", "body", "title", "link_description",
     "caption", "cta_text", "link_url", "card_titles", "card_bodies", "card_links", "image_urls", "image_files",
     "video_urls", "image_text", "eu_total_reach", "eu_reach_by_country", "uk_total_reach", "payer", "beneficiary",
+    # from the row's own link_url (and caption) and its media files on disk, at export
+    "campaign_name", "destination", "landing_domain", "media_hash",
 ]
 
 EU_COUNTRIES = frozenset("AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE".split())
@@ -46,6 +50,8 @@ DOC_NOT_FOUND = ("Meta changed its Ad Library queries (GraphQL document not foun
                  "update SEARCH_DOC_ID / DETAIL_DOC_ID in tools/meta_ad_library/client.py")
 INACTIVE_NOTE = ("Inactive Creatives outside the EU are only partly listed by Meta; "
                  "don't read stopped counts as complete.")
+NO_EARLIER_RUN = ("no earlier run of Page {page_id} under {out}: nothing to export "
+                  "(run without --stage export first)")
 _PAGE_ARG_ERROR = "expected a numeric Page ID or an Ad Library URL containing view_all_page_id=…"
 _VIEW_ALL = re.compile(r"[?&]view_all_page_id=(\d+)(?:&|#|$)")
 
@@ -124,6 +130,21 @@ def _entity_name(client: MetaClient, page_id: str, out: Path) -> str:
     return f"{name} {page_id}" if name else page_id
 
 
+def _known_entity(out: Path, page_id: str, run_name: str) -> Path:
+    """The entity folder an earlier run of the Page made, found offline from the `entity.json` markers (an export
+    needs no Page name lookup). A folder holding the run wins when two belong to the Page."""
+    found = []
+    for marker in sorted((out / TOOL_NAME).glob("*/entity.json")):
+        try:
+            if json.loads(marker.read_text(encoding="utf-8")).get("id") == page_id:
+                found.append(marker.parent)
+        except (OSError, ValueError, AttributeError):
+            continue
+    if not found:
+        raise ValueError(NO_EARLIER_RUN.format(page_id=page_id, out=out))
+    return next((d for d in found if (d / "runs" / run_name).is_dir()), found[0])
+
+
 def run_dir_name(options: MetaOptions) -> str:
     name = f"{region_label(options.region)}_{options.status}_{options.start or 'all'}_{options.end or 'all'}"
     return name + ("_variations" if options.variations else "")
@@ -137,9 +158,43 @@ def _blank(v) -> object:
     return "" if v is None else v
 
 
-def _rows(q: WorkQueue, options: MetaOptions) -> list[dict]:
+class _MediaHashes:
+    """`media_hash` of a row: the first 16 hex digits of each media file's SHA-256, in `image_files` order, "" for
+    a file missing on disk (so the hashes stay aligned with the files). Each file is hashed once per export."""
+
+    def __init__(self, entity: Path):
+        self._entity = entity
+        self._known: dict[str, str] = {}
+
+    def _hash(self, rel: str) -> str:
+        if rel not in self._known:
+            try:
+                self._known[rel] = hashlib.sha256((self._entity / rel).read_bytes()).hexdigest()[:16]
+            except OSError:
+                self._known[rel] = ""
+        return self._known[rel]
+
+    def __call__(self, files: list[str]) -> str:
+        hashes = [self._hash(rel) for rel in files]
+        return _join(hashes) if any(hashes) else ""
+
+
+def _fill_collation_counts(rows: list[dict]) -> None:
+    """Meta gives a Collation group's count on its first member only: every row of the group gets the largest
+    count any member has in this run."""
+    counts: dict[str, int] = {}
+    for r in rows:
+        if r["collation_id"] and r["collation_count"] != "":
+            counts[r["collation_id"]] = max(counts.get(r["collation_id"], 0), int(r["collation_count"]))
+    for r in rows:
+        if r["collation_id"] in counts:
+            r["collation_count"] = counts[r["collation_id"]]
+
+
+def _rows(q: WorkQueue, entity: Path) -> list[dict]:
     # whatever OCR results the queue holds, also from an earlier run with --ocr
     texts = {key: (r or {}).get("image_text", "") for key, r in q.results("ocr")}
+    media_hash = _MediaHashes(entity)
     rows: dict[str, dict] = {}
     for item in row_items(q):
         if item.key in rows:
@@ -147,6 +202,7 @@ def _rows(q: WorkQueue, options: MetaOptions) -> list[dict]:
         c, v, n = row_from_payload(item.payload)
         eu = item.payload.get("eu_reach") or {}
         cards = v.cards
+        files = ((item.result or {}).get("image_files")) or []
         rows[item.key] = {
             "library_id": c.library_id,
             "ad_library_url": f"https://www.facebook.com/ads/library/?id={c.library_id}",
@@ -159,7 +215,7 @@ def _rows(q: WorkQueue, options: MetaOptions) -> list[dict]:
             "card_titles": _join(k.title for k in cards), "card_bodies": _join(k.body for k in cards),
             "card_links": _join(k.link_url for k in cards),
             "image_urls": _join(media_urls(v)),
-            "image_files": _join(((item.result or {}).get("image_files")) or []),
+            "image_files": _join(files),
             "video_urls": _join([*v.video_urls, *(k.video_url for k in cards if k.video_url)]),
             "image_text": texts.get(item.key, ""),
             "eu_total_reach": _blank(eu.get("eu_total")),
@@ -167,8 +223,12 @@ def _rows(q: WorkQueue, options: MetaOptions) -> list[dict]:
             if eu.get("eu_by_country") else "",
             "uk_total_reach": _blank(eu.get("uk_total")),
             "payer": eu.get("payer", ""), "beneficiary": eu.get("beneficiary", ""),
+            "campaign_name": campaign_name(v.link_url), "destination": destination(v.link_url),
+            "landing_domain": landing_domain(v.link_url, v.caption), "media_hash": media_hash(files),
         }
-    return sorted(rows.values(), key=lambda r: (r["library_id"], r["variation"]))
+    out = sorted(rows.values(), key=lambda r: (r["library_id"], r["variation"]))
+    _fill_collation_counts(out)
+    return out
 
 
 def _listing_complete(q: WorkQueue) -> bool:
@@ -186,6 +246,8 @@ def scrape(options: MetaOptions, *, session: PacedSession | None = None, ocr=rec
     Messages go to the `adrenalin` logger (and `run.log` in the run folder). `today` dates the listing (an open
     Shown period is listed again at most once a day)."""
     query = _query(options)
+    if options.stage == "export":
+        return _export_only(options)
     own_session = session is None
     if own_session:
         session = make_session(options.out, options.proxies, options.wait_on_block,
@@ -203,7 +265,7 @@ def scrape(options: MetaOptions, *, session: PacedSession | None = None, ocr=rec
             ctx = MetaContext(client=client, session=session, query=query, entity=ent, cache=cache,
                               variations=options.variations, eu_reach=options.eu_reach, ocr=options.ocr,
                               today=today, recognize=ocr)
-            return _scrape_run(options, q, MetaStages(ctx), run=run, poll=poll)
+            return _scrape_run(options, q, MetaStages(ctx), run=run, entity=ent, poll=poll)
     finally:
         if q is not None:
             q.close()
@@ -213,20 +275,38 @@ def scrape(options: MetaOptions, *, session: PacedSession | None = None, ocr=rec
             session.close()
 
 
-def _scrape_run(options: MetaOptions, q: WorkQueue, stages_obj: MetaStages, *, run: Path,
+def _export_only(options: MetaOptions) -> MetaResult:
+    """`--stage export`: the CSV from the queue and the media files on disk. Offline: no session, no browser and
+    no Page name lookup (the entity folder is found from an earlier run's `entity.json`)."""
+    run_name = run_dir_name(options)
+    run = _known_entity(options.out, options.page_id, run_name) / "runs" / run_name
+    run.mkdir(parents=True, exist_ok=True)
+    with run_log(run):
+        q = WorkQueue(run / "state.sqlite3")
+        try:
+            return _export(options, q, None, run=run, entity=run.parents[1])
+        finally:
+            q.close()
+
+
+def _scrape_run(options: MetaOptions, q: WorkQueue, stages_obj: MetaStages, *, run: Path, entity: Path,
                 poll: float) -> MetaResult:
-    if options.stage != "export":
-        stages_obj.prepare(q, options.stage)
+    stages_obj.prepare(q, options.stage)
     stages = stages_obj.stages(q, options.stage)
     bars = [stage_bar(s.name, *_STAGE_LABELS[s.name]) for s in stages]
     with run_progress(q, bars, options.progress and bool(stages)):
         rr = Pipeline(q, stages, poll=poll, fatal=FATAL).run() if stages else RunResult()
+    return _export(options, q, rr, run=run, entity=entity)
 
-    rows = _rows(q, options)
+
+def _export(options: MetaOptions, q: WorkQueue, rr: RunResult | None, *, run: Path, entity: Path) -> MetaResult:
+    """Write `ads.csv` and `summary.json` from the queue. `rr` is None when no stage ran (`--stage export`)."""
+    rows = _rows(q, entity)
     csv_path = run / "ads.csv"
     n = write_csv_atomic(csv_path, CSV_FIELDS, rows)
     summary_path = run / "summary.json"
-    if not stages:  # nothing ran (`--stage export`): keep the stage times of the run that did the work
+    if rr is None:  # nothing ran (`--stage export`): keep the stage times of the run that did the work
+        rr = RunResult()
         rr.stage_seconds = previous_stage_seconds(summary_path)
     listed = {r["library_id"] for r in rows}
     complete = _listing_complete(q)

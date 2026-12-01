@@ -7,7 +7,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import requests
@@ -92,12 +92,20 @@ def image_name(p: Preview) -> str:
     return p.image_id or hashlib.sha1(p.url.encode()).hexdigest()[:20]
 
 
+def _utc(t: datetime) -> str:
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def creative_fields(c: ListedCreative) -> dict:
+    """A listed Creative's fields as stored in queue payloads. `first_shown_at` / `last_shown_at` keep the
+    listing's time of day (UTC, to the second); runs listed before they were stored have only the dates."""
     return {
         "creative_id": c.creative_id,
         "format": c.format,
         "first_shown": c.first_shown.date().isoformat(),
         "last_shown": c.last_shown.date().isoformat(),
+        "first_shown_at": _utc(c.first_shown),
+        "last_shown_at": _utc(c.last_shown),
         "days_shown": c.days_shown,
     }
 

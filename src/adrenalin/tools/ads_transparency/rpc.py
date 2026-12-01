@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 import requests
@@ -98,10 +99,17 @@ def _build_detail_request(advertiser_id: str, creative_id: str) -> dict:
 
 
 def _int_or_none(v: Any) -> int | None:
+    """An integer, or a number with a fraction (`"365.5"`, a preview's width) rounded half up; None otherwise."""
+    if isinstance(v, (int, str)) and not isinstance(v, bool):
+        try:
+            return int(v)
+        except ValueError:
+            pass
     try:
-        return int(v)
+        f = float(v)
     except (TypeError, ValueError):
         return None
+    return math.floor(f + 0.5) if math.isfinite(f) else None
 
 
 def _attr(tag: str, name: str) -> str | None:
@@ -246,6 +254,12 @@ def preview_ids(url: str) -> tuple[str, str]:
     """(Ads account ID, Ad group ID) a content.js Preview URL exposes; `""` for each that is absent."""
     q = dict(parse_qsl(urlparse(url).query))
     return q.get("obfuscatedCustomerId", ""), q.get("adGroupId", "")
+
+
+def ad_id(url: str) -> str:
+    """The Ad ID a content.js Preview URL exposes (its numeric `creativeId`); `""` when absent."""
+    v = dict(parse_qsl(urlparse(url).query)).get("creativeId", "")
+    return v if v.isdigit() else ""
 
 
 class TransparencyClient:

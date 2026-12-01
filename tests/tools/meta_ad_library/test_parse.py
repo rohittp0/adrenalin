@@ -83,11 +83,61 @@ def test_template_copy_dropped():
         for c in parse_search_page(load(name)).creatives:
             for v in c.variations:
                 n += 1
-                texts = [v.body, v.title, v.link_description, v.caption, v.cta_text, v.link_url]
+                texts = [v.body, v.title, v.link_description, v.caption, v.cta_text]
                 for card in v.cards:
-                    texts += [card.title, card.body, card.link_url, card.link_description]
+                    texts += [card.title, card.body, card.link_description]
                 assert not any("{{" in t for t in texts)
     assert n > 0
+
+
+TRACKED = "https://x.com/?utm_campaign={{campaign.name}}&destination=Paris"
+ENCODED = "https://x.com/?trafficSource=%7B%7Bcampaign.name%7D%7D&destination=Rome"
+
+
+def _with(edit) -> list:
+    """search_page.json with `edit(raw_creative)` applied to every Creative, parsed."""
+    body = json.loads(load("search_page.json"))
+    for edge in body["data"]["ad_library_main"]["search_results_connection"]["edges"]:
+        for raw in edge["node"]["collated_results"]:
+            edit(raw)
+    return parse_search_page(json.dumps(body)).creatives
+
+
+def test_landing_url_with_a_tracking_placeholder_is_kept():
+    """Template copy is blanked in copy fields only: a landing URL keeps its `{{campaign.name}}`."""
+    def edit(raw):
+        s = raw["snapshot"]
+        s["link_url"], s["title"], s["caption"] = TRACKED, "{{product.name}}", "{{product.brand}}"
+        for i, card in enumerate(s.get("cards") or []):
+            card["link_url"] = TRACKED if i % 2 == 0 else ENCODED
+            card["title"] = "{{product.name}}"
+
+    creatives = {c.display_format: c for c in _with(edit)}
+    image = creatives["IMAGE"].variations[0]
+    assert image.link_url == TRACKED and image.title == image.caption == ""
+    dpa = creatives["DPA"].variations[0]
+    assert dpa.link_url == TRACKED
+    assert [k.link_url for k in dpa.cards[:2]] == [TRACKED, ENCODED] and all(k.title == "" for k in dpa.cards)
+    dco = creatives["DCO"]
+    assert [v.link_url for v in dco.variations[:2]] == [TRACKED, ENCODED] and dco.variations[0].title == ""
+
+
+def test_dco_variation_falls_back_to_the_snapshot():
+    """DCO cards often carry no caption (and sometimes no link or CTA): the snapshot's value is used then."""
+    page = parse_search_page(load("search_page.json"))
+    dco = next(c for c in page.creatives if c.library_id == "1535930091652737")
+    assert [v.caption for v in dco.variations] == ["play.google.com"] * 2
+    assert [v.cta_text for v in dco.variations] == ["Book Now"] * 2  # the card's own CTA wins
+
+    def edit(raw):
+        s = raw["snapshot"]
+        s["link_url"], s["cta_text"] = "https://snap.example/?q=Oslo", "Shop now"
+        for card in s.get("cards") or []:
+            card["link_url"], card["cta_text"], card["caption"] = "", None, ""
+
+    dco = next(c for c in _with(edit) if c.library_id == "1535930091652737")
+    assert [(v.link_url, v.cta_text, v.caption) for v in dco.variations] == [
+        ("https://snap.example/?q=Oslo", "Shop now", "play.google.com")] * 2
 
 
 def test_search_page_cursor():

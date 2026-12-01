@@ -38,7 +38,8 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.set_defaults(_parser=p)
 
 
-def run(args: argparse.Namespace) -> int:
+def check(args: argparse.Namespace) -> tuple:
+    """Check the arguments (usage errors exit) and return the Shown period (start, end)."""
     parser: argparse.ArgumentParser = args._parser
     start, end = resolve_period(args, parser)
     if args.phase is not None and (not math.isfinite(args.phase) or args.phase <= 0):
@@ -49,7 +50,11 @@ def run(args: argparse.Namespace) -> int:
         parser.error("--coverage must be between 0 and 1 (exclusive)")
     if args.max_ads is not None and args.max_ads < 1:
         parser.error("--max-ads must be at least 1")
+    return start, end
 
+
+def run(args: argparse.Namespace) -> int:
+    start, end = check(args)
     options = api.ScrapeOptions(
         advertiser_id=args.advertiser_id, region=args.region, start=start, end=end,
         variations=args.variations, vision=args.vision, vision_model=args.vision_model,
@@ -71,4 +76,4 @@ def run(args: argparse.Namespace) -> int:
     return run_cli(args, body, user_errors=(OcrUnavailable,))
 
 
-TOOL = Tool("ads-transparency", HELP, add_arguments, run)
+TOOL = Tool("ads-transparency", HELP, add_arguments, run, check)

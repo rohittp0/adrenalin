@@ -37,6 +37,10 @@ def add_run_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("-v", "--verbose", action="store_true", help="also print debug messages")
 
 
+# Shown period flags set together: an input file row that sets any of them replaces all of them.
+PERIOD_DESTS = ("start", "end", "days")
+
+
 def add_period_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--region", default="anywhere", help="ISO alpha-2 country code (IN, US) or 'anywhere' (default)")
     p.add_argument("--start", type=iso_date, help="first day of the shown period, YYYY-MM-DD (inclusive)")

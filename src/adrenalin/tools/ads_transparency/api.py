@@ -30,13 +30,16 @@ from adrenalin.tools.ads_transparency.copy import (  # noqa: F401
     copy_status,
     is_broken_preview,
     stale_content_read,
+    website_from,
 )
 from adrenalin.tools.ads_transparency.hosts import DEFAULT, HOSTS
+from adrenalin.tools.ads_transparency.overlay import Overlay, clean_sitelinks, parse_overlay
 from adrenalin.tools.ads_transparency.rpc import (
     HOST,
     ListedCreative,
     Query,
     TransparencyClient,
+    ad_id,
     preview_ids,
     transparency_url,
 )
@@ -72,7 +75,11 @@ CSV_FIELDS: tuple[str, ...] = (
     "sitelinks", "full_text", "video_id", "video_url", "video_title", "preview_url", "image_file",
     "image_width", "image_height", "logo_url", "image_urls", "extraction_method", "extraction_model",
     "extraction_confidence", "copy_status", "sample_weight", "sample_role", "ads_account_id", "ads_account_source", "ad_group_id",
+    "ad_id", "first_shown_at", "last_shown_at", "campaign_cluster", "upload_batch", "promotion", "prices",
+    "business_name",
 )
+# IDs of one Ads account closer than this belong together (Campaign cluster, Upload batch)
+CLUSTER_GAP = 1000
 
 
 @dataclass(frozen=True)
@@ -166,6 +173,25 @@ def _advertiser_name(client: TransparencyClient, query: Query, out: Path) -> str
     name = cached_entity_name(out, "advertisers.json", query.advertiser_id, lambda: client.advertiser_name(query))
     if not name:
         raise ValueError(f"No creatives found for {query.advertiser_id}")
+    return name
+
+
+def _stored_advertiser_name(out: Path, advertiser_id: str) -> str:
+    """The Advertiser's name without any request (`--stage export`): the name cache, else the `entity.json` an
+    earlier run left in its output folder."""
+    def on_disk() -> str | None:
+        for marker in sorted((out / TOOL_NAME).glob("*/entity.json")):
+            try:
+                entity = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(entity, dict) and entity.get("id") == advertiser_id and entity.get("name"):
+                return entity["name"]
+        return None
+
+    name = cached_entity_name(out, "advertisers.json", advertiser_id, on_disk)
+    if not name:
+        raise ValueError(f"no earlier run of {advertiser_id} under {out / TOOL_NAME}: nothing to export")
     return name
 
 
@@ -311,6 +337,38 @@ def infer_accounts(rows: list[dict]) -> None:
             r["ads_account_id"], r["ads_account_source"] = "", ""
 
 
+def assign_clusters(rows: list[dict], id_field: str, out_field: str, gap: int = CLUSTER_GAP) -> None:
+    """Fill `out_field` in place: within each Ads account (`ads_account_id`; rows without one form their own group),
+    the distinct numeric `id_field` values sorted, split wherever the next is `gap` or more above the previous. A
+    group is named by its lowest ID, so names stay put across reruns unless a lower ID joins. Blank when the row
+    has no numeric ID. Ad group IDs give the Campaign cluster, Ad IDs the Upload batch."""
+    ids: dict[str, set[int]] = {}
+    for r in rows:
+        if str(r.get(id_field) or "").isdigit():
+            ids.setdefault(r.get("ads_account_id") or "", set()).add(int(r[id_field]))
+    name: dict[tuple[str, int], str] = {}
+    for account, values in ids.items():
+        first = prev = None
+        for v in sorted(values):
+            if prev is None or v - prev >= gap:
+                first = v
+            name[(account, v)] = str(first)
+            prev = v
+    for r in rows:
+        v = str(r.get(id_field) or "")
+        r[out_field] = name.get((r.get("ads_account_id") or "", int(v)), "") if v.isdigit() else ""
+
+
+def listing_copy(overlay: Overlay) -> dict | None:
+    """Copy of a Creative left out of the Copy sample, read from its listed Preview URL's overlay (no request);
+    None when the overlay has none. Such rows stay exploratory (ADR 0003): never weighted, never counted."""
+    if not (overlay.headline or overlay.description or overlay.display_url):
+        return None
+    return {"headline": overlay.headline, "description": overlay.description, "display_url": overlay.display_url,
+            "website": website_from(overlay.display_url), "extraction_method": "listing",
+            "extraction_confidence": 1.0, "copy_status": "read", "sample_role": "exploratory", "sample_weight": ""}
+
+
 def is_sampled(q: WorkQueue) -> bool:
     """Whether the run reads a Copy sample (admission probability below 1) rather than the whole Inventory."""
     return sampling_meta(q).get("p", 1.0) < 1.0
@@ -319,7 +377,11 @@ def is_sampled(q: WorkQueue) -> bool:
 def _rows(q: WorkQueue, options: ScrapeOptions, tally: SampleTally, sampled: bool) -> list[dict]:
     """CSV rows: every Variation that reached fetch, one Variation-1 row per Creative still in (or failed in) detail,
     and one `not_sampled` row per held Creative. Every row of a Creative carries the Creative's weight
-    (`SampleTally.weight`, decided by its Variation 1)."""
+    (`SampleTally.weight`, decided by its Variation 1).
+
+    Everything a content.js Preview URL carries is read from the stored URL, with no request: the Ad ID, the
+    overlay's promotion, price and business name assets, and for a held Creative its copy (`listing_copy`). Listing
+    copy is applied after Ads accounts are inferred, so its websites never decide an inference."""
     region = region_label(options.region)
     listing: dict[str, dict] = {}
     fetched = q.items("fetch")
@@ -337,6 +399,8 @@ def _rows(q: WorkQueue, options: ScrapeOptions, tally: SampleTally, sampled: boo
     copies = read_results(extracts)
     exhausted = exhausted_reads(q)
     rows = []
+    listing_copies: list[dict | None] = []  # per row, applied once accounts are inferred
+    selected = tally.representative or set()
     for key, payload, fetch_result, is_held in entries:
         pl = {**payload, **listing.get(payload["creative_id"], {})}
         pl.setdefault("variation", 1)  # a held (or not yet detailed) Creative's Variations aren't listed yet
@@ -345,9 +409,16 @@ def _rows(q: WorkQueue, options: ScrapeOptions, tally: SampleTally, sampled: boo
         c = (None if is_held else copies.get(key)) or {}
         status = row_status(extract_status, c, pl.get("format", ""), key, exhausted, held=is_held)
         weight = "" if is_held else tally.weight(pl["creative_id"], sampled)
-        account, ad_group = preview_ids(p.get("url", "")) if p.get("kind") == "content_js" else ("", "")
+        js_url = p.get("url", "") if p.get("kind") == "content_js" else ""
+        account, ad_group = preview_ids(js_url) if js_url else ("", "")
+        overlay = parse_overlay(js_url) if js_url else None
         cr = pl["creative_id"]
         conf = c.get("confidence")
+        sitelinks = c.get("sitelinks")
+        if c.get("method") == "content_js" and isinstance(sitelinks, list):
+            sitelinks = clean_sitelinks(sitelinks, overlay)
+        listed = listing_copy(overlay) if overlay is not None and status == "not_sampled" and cr not in selected \
+            else None
         rows.append({
             "transparency_url": transparency_url(options.advertiser_id, cr, region),
             "creative_id": cr,
@@ -359,7 +430,7 @@ def _rows(q: WorkQueue, options: ScrapeOptions, tally: SampleTally, sampled: boo
             "days_shown": _blank(pl.get("days_shown")),
             **{k: c.get(k, "") for k in ("website", "landing_url", "display_url", "brand", "headline",
                                          "description", "cta")},
-            "sitelinks": _join(c.get("sitelinks")),
+            "sitelinks": _join(sitelinks),
             "full_text": _lines(c.get("full_text")),
             "video_id": c.get("video_id", ""),
             "video_url": watch_url(c["video_id"]) if c.get("video_id") else "",
@@ -381,9 +452,23 @@ def _rows(q: WorkQueue, options: ScrapeOptions, tally: SampleTally, sampled: boo
             "ads_account_id": account,
             "ads_account_source": "",
             "ad_group_id": ad_group,
+            "ad_id": ad_id(js_url),
+            "first_shown_at": pl.get("first_shown_at", ""),
+            "last_shown_at": pl.get("last_shown_at", ""),
+            "campaign_cluster": "",
+            "upload_batch": "",
+            "promotion": overlay.promotion if overlay else "",
+            "prices": overlay.prices if overlay else "",
+            "business_name": overlay.business_name if overlay else "",
         })
+        listing_copies.append(listed)
     rows = [{k: _one_line(v) for k, v in r.items()} for r in rows]
     infer_accounts(rows)
+    for r, listed in zip(rows, listing_copies):
+        if listed:
+            r.update({k: _one_line(v) for k, v in listed.items()})
+    assign_clusters(rows, "ad_group_id", "campaign_cluster")
+    assign_clusters(rows, "ad_id", "upload_batch")
     rows.sort(key=lambda r: (r["creative_id"], int(r["variation"])))
     return rows
 
@@ -488,7 +573,9 @@ def scrape(options: ScrapeOptions, *, session: PacedSession | None = None, ocr=r
     q: WorkQueue | None = None
     try:
         client = TransparencyClient(session)
-        name = _advertiser_name(client, query, options.out)
+        # export reads only the run folder: it must work offline, so the name never comes from Google
+        name = _stored_advertiser_name(options.out, options.advertiser_id) if options.stage == "export" \
+            else _advertiser_name(client, query, options.out)
         ent = entity_dir(options.out, TOOL_NAME, options.advertiser_id, name)
         cache = ExtractionCache(cache_dir(options.out) / "extract.sqlite3")
         if codex is None:

@@ -10,6 +10,10 @@ Exports every creative an advertiser showed on [Google Ads Transparency](https:/
 
 Exports every Creative a Facebook Page showed in the [Meta Ad Library](https://www.facebook.com/ads/library/) to a CSV: status, dates shown, platforms, page, copy, Cards, DCO Variations, link and media URLs, and optionally EU reach, payer and beneficiary. It calls the Ad Library's own GraphQL (see `docs/adr/0004-meta-web-ad-library-not-graph-api.md`), logged out, and downloads media with plain requests. Runs are paced and resumable like ads-transparency.
 
+## meta-network
+
+Reads the meta-ad-library runs already on disk (no requests) and maps which Pages belong together: each Page's payers (Operators), landing domains, Campaign names and media files, and the links between Pages with how strong the evidence is.
+
 ## Install
 
 Requires Python 3.13 and [uv](https://docs.astral.sh/uv/).
@@ -81,6 +85,56 @@ Caveats:
 
 Output goes to `out/meta-ad-library/<page-slug>-<page-id>/runs/<REGION>_<status>_<start>_<end>[_variations]/ads.csv` (e.g. `out/meta-ad-library/makemytrip-120740541030/runs/IN_active_all_all/`: the Page ID keeps two Pages with the same name apart, and start and end print `all` when unset), with `summary.json` and `state.sqlite3` beside it.
 
+Columns derived from each Creative's own data (no extra requests):
+
+| Column | Meaning |
+|---|---|
+| `campaign_name` | The Meta Campaign name from the landing URL's tracking parameters (`utm_campaign`, `trafficSource`, `utm_source`, `campaign`, first usable one). Blank when Meta left `{{campaign.name}}` unfilled or the value only names the platform (`facebook`, `ig`) |
+| `destination` | What the landing URL searches for (`destination`, `destinations` or `q`) |
+| `landing_domain` | The landing URL's host without `www.`; from the caption (Meta shows the domain there) when the link is blank |
+| `media_hash` | One 16-hex SHA-256 prefix per downloaded file in `image_files`, in the same order: the same picture under different fbcdn URLs gets the same hash |
+
+`collation_count` is filled on every member of a Collation group (Meta gives it on the first only). Landing URLs that contain a tracking placeholder are kept as given (they used to be blanked as Template copy).
+
+`--stage export` rewrites the CSV from the stored run with no requests and no browser. Parser fixes reach an existing run only when its Creatives are listed again: a full rerun (or `--stage list`) relists at most once a day while the Shown period is open, and once after it has ended.
+
+### meta-network usage
+
+```bash
+uv run adrenalin meta-network                      # every Page under out/meta-ad-library/
+uv run adrenalin meta-network --pages 673636242493504 664296226759590
+```
+
+For each Page it uses the run whose `ads.csv` is newest and writes to `out/meta-network/<date>/`:
+
+- `pages.csv`: per Page, the run used and whether its listing was complete, Creatives (distinct Library IDs), `payer_status` (`fetched`, `partial` or `not_fetched`: payers come only with `--eu-reach`), Operators with Creative counts, top landing domains, Campaign names and their tokens, and distinct media files.
+- `operators.csv`: one row per payer (an Operator), its Pages and Creatives per Page, and the other payers on the same Pages (never merged).
+- `links.csv`: one row per Page pair and evidence: `operator` (same payer, strong), `campaign_token` and `media` (medium), `landing_domain` (weak; Meta's and app stores' own domains don't count). Only a shared payer means the same Operator.
+
+Columns an older export lacks are blank (listed in `summary.json` under `missing_columns`); `meta-ad-library <page> --stage export` with the same flags fills them.
+
+### Many ids from a CSV (every tool)
+
+Every tool takes `--input FILE.csv` in place of its id, and runs once per row, one row after another:
+
+```bash
+uv run adrenalin meta-ad-library --input inputs/meta-pages.csv --status active --start 2026-11-01 --end 2026-11-30
+uv run adrenalin ads-transparency --input advertisers.csv --region IN --days 7
+```
+
+```csv
+page,status,region,start,end
+620373634491217,,,,
+673636242493504,all,AE,2026-01-01,2026-01-31
+```
+
+- The first row is a header. The first column is the id (Advertiser ID, Page ID or Ad Library URL), whatever its header says.
+- Every other column is a flag for that row, named as on the command line without the dashes (`region`, `eu-reach` or `eu_reach`, `no-countries`). A filled cell overrides the command line for that row; a blank cell keeps the command line's value. Switch columns take `yes` or `no`.
+- A row that sets any of `start`, `end` or `days` replaces the command line's Shown period.
+- Every row is checked before the first run: an unknown column or a bad value anywhere is a usage error (exit `2`) and nothing runs.
+- A blocked row stops the rest (they would hit the same host); failed and incomplete rows move on to the next row. At the end it prints one outcome line per row and exits with the worst row's code (blocked `2`, failed `1`, incomplete `3`, ok `0`). Rerun the same command to continue: each row resumes its own run folder as the single-id command would, so rows already finished do little more work (for Meta, a relist at most once a day while the Shown period is open). `--days N` becomes concrete dates when each row starts, so a batch that crosses midnight, or a rerun on a later day, gives later rows a different Shown period and a new run folder; give `--start`/`--end` for a batch you will resume.
+- Each row writes the same output as the single-id command would; there is no combined CSV.
+
 ## Output
 
 ```
@@ -92,6 +146,20 @@ out/ads-transparency/<advertiser-slug>/
     state.sqlite3                resumable run state
 out/.cache/                      cooldown and extraction caches
 ```
+
+ads-transparency columns derived from data Google already sends (no extra requests):
+
+| Column | Meaning |
+|---|---|
+| `ad_id` | Google Ads' own ad ID (`creativeId` in the `content.js` Preview URL). Higher = created later; blank for image-only Previews |
+| `first_shown_at`, `last_shown_at` | First and last shown to the second (UTC). Filled from the listing, so only in runs listed after this column was added |
+| `campaign_cluster` | Ad groups of one Ads account under 1,000 IDs apart, named by the lowest Ad group ID: "same campaign", not a campaign count (see `CONTEXT.md`) |
+| `upload_batch` | Creatives of one Ads account whose Ad IDs are under 1,000 apart (created in one upload), named by the lowest Ad ID |
+| `promotion` | Promotion asset, e.g. `Up to 75% off: Paris Hotels (Black Friday)` |
+| `prices` | Price assets, e.g. `5 Star Hotels (Bespoke guest services): from EUR 202/night \| …` (unknown unit codes show as `unit=N`) |
+| `business_name` | The business name asset shown with the ad |
+
+Promotion and price text no longer leaks into `sitelinks`. A text Creative outside the Copy sample whose listing carries its copy (the `overlay=` of its `content.js` URL) gets that copy for free: `copy_status` `read`, `sample_role` `exploratory`, no `sample_weight`, `extraction_method` `listing`; it never changes the sample design, weights or Ads account inference. `landing_url` stays blank for search ads: Transparency does not publish their final URL. `--stage export` makes no requests: it needs an earlier run of the Advertiser under the same `--out`.
 
 See `CONTEXT.md` for terminology and `docs/adr/` for design decisions. Tests: `uv run pytest`.
 

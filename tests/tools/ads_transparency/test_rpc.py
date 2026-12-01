@@ -271,3 +271,42 @@ def test_client_detail_returns_raw_response_and_variations_still_parse():
     client = TransparencyClient(FakeSession([body]))
     assert client.detail("AR1", "CR2") == body
     assert client.variations("AR1", "CR2") == parse_detail(body)
+
+
+def test_preview_sizes_with_a_fraction_are_rounded():
+    from adrenalin.tools.ads_transparency.rpc import parse_preview
+
+    html = '<img src="https://tpc.googlesyndication.com/archive/simgad/1" width="365.5" height="228.4">'
+    p = parse_preview({"3": {"3": {"2": html}}})
+    assert (p.width, p.height) == (366, 228)
+
+
+@pytest.mark.parametrize("raw, want", [
+    ("365.5", 366), ("364.5", 365), ("12", 12), (7, 7), ("1e3", 1000), ("abc", None), ("", None), (None, None),
+    ("inf", None), ("nan", None), (float("inf"), None),
+])
+def test_int_or_none(raw, want):
+    from adrenalin.tools.ads_transparency.rpc import _int_or_none
+
+    assert _int_or_none(raw) == want
+
+
+def test_ad_id_is_the_creative_id_parameter():
+    from adrenalin.tools.ads_transparency.rpc import ad_id
+
+    url = ("https://displayads-formats.googleusercontent.com/ads/preview/content.js?client=ads-integrity-transparency"
+           "&obfuscatedCustomerId=9008425724&creativeId=826469526922&adGroupId=199928326066&overlay=x")
+    assert ad_id(url) == "826469526922"
+    assert ad_id("https://tpc.googlesyndication.com/simgad/123") == ""
+    assert ad_id("https://x.example/content.js?creativeId=abc") == ""  # never a non-numeric ID
+
+
+def test_listed_creative_keeps_full_shown_timestamps():
+    from adrenalin.tools.ads_transparency.stages import creative_fields
+
+    c = parse_search_page(_load("search_page.json")).creatives[0]
+    f = creative_fields(c)
+    assert f["first_shown"] == c.first_shown.date().isoformat()
+    assert f["first_shown_at"] == c.first_shown.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert f["last_shown_at"] == c.last_shown.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert f["first_shown_at"].startswith(f["first_shown"]) and len(f["first_shown_at"]) == 20
