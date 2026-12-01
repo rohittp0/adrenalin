@@ -3,3 +3,4 @@ out/
 .venv/
 __pycache__/
 .playwright-mcp
+inputs/
