@@ -1541,6 +1541,27 @@ def test_old_unparsed_and_store_badge_rows_are_reextracted_once(tmp_path):
     assert fake.calls["content_js"] == before + 2  # not re-extracted again
 
 
+def test_rows_shifted_by_a_scheme_display_url_are_reextracted_once(tmp_path):
+    fake = FakeGoogle()
+    run_scrape(tmp_path, fake)
+    q = WorkQueue(run_dir(tmp_path) / "state.sqlite3")
+    it = _text_js_item(q)
+    good = it.result
+    # a read of the parser that missed "http://..." display lines: every field one slot late
+    shifted = {k: v for k, v in good.items() if k != "content_version"}
+    shifted |= {"display_url": "", "website": "", "headline": "http://www.example.com/",
+                "description": good["headline"], "sitelinks": [good["description"]]}
+    q.complete("extract", it.key, {**shifted, "content_version": 2})
+    q.close()
+    before = fake.calls["content_js"]
+    run_scrape(tmp_path, fake)
+    got = extract_results(tmp_path)[it.key]
+    assert (got["headline"], got["description"]) == (good["headline"], good["description"])
+    assert fake.calls["content_js"] == before + 1
+    run_scrape(tmp_path, fake)
+    assert fake.calls["content_js"] == before + 1  # not re-extracted again
+
+
 def _text_js_item(q):
     """The first done extract item of a text content.js Preview that was read with a headline and description."""
     return next(i for i in q.items("extract", "done")

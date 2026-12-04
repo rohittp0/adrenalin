@@ -282,6 +282,22 @@ def test_content_js_text_ad_without_url_has_no_junk_display_url():
     assert c.description == "A description here"
 
 
+def test_content_js_text_ad_with_scheme_display_url():
+    # MacPaw's Dynamic Search Ads render the display line as "http://www.macpaw.com/"
+    c = parse_content_js(_page("macpaw.com", "http://www.macpaw.com/", "How to remove widgets on Mac",
+                               "Clean years worth of clutter from your MacBook."))
+    assert (c.brand, c.display_url, c.website) == ("macpaw.com", "http://www.macpaw.com/", "macpaw.com")
+    assert c.headline == "How to remove widgets on Mac"
+    assert c.description == "Clean years worth of clutter from your MacBook." and c.sitelinks == []
+
+
+def test_ocr_text_ad_with_scheme_display_url():
+    c = parse_text_ad_ocr(_ad("macpaw.com", "http://www.macpaw.com/"))
+    assert (c.brand, c.display_url, c.website) == ("macpaw.com", "http://www.macpaw.com/", "macpaw.com")
+    assert c.headline == "Cheap Flights on Flights70 - Save Upto 70% on flight ticket"
+    assert c.confidence == 1.0
+
+
 def test_content_js_code_noise_still_filtered():
     c = parse_content_js(_page("0&&m.h", "x.call(a)", "Acme", "www.acme.com", "Headline", "Desc"))
     assert c.brand == "Acme" and c.display_url == "www.acme.com"

@@ -20,7 +20,7 @@ CTA_WORDS = {"Install", "Download", "Get", "Open", "Learn more", "Visit site", "
 _CTA_LOWER = {w.lower() for w in CTA_WORDS}
 OCR_METHODS = ("apple_vision", "tesseract")
 _SKIP_STRINGS = {"Single Ad Rendering Service"}
-_URL_RE = re.compile(r"^[\w.-]+\.[a-z]{2,}(/\S*)?$")
+_URL_RE = re.compile(r"^(?i:https?://)?[\w.-]+\.[a-z]{2,}(/\S*)?$")  # "http://www.macpaw.com/" too
 _ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})")
 _MARKUP_RE = re.compile(r">([^<>]+)<")
 _JS_CODE_RE = re.compile(r"[{}\\]|=>|&&|\|\||\bfunction\b|\bvar\b|\.\w+\(|\w\(\w*\)|\w\[|\)[\w!;{)]|\)\s*[;{]|\(!")
@@ -210,15 +210,17 @@ def _video_headline_description(strings: list[str], brand: str) -> tuple[str, st
 
 
 # Bumped when content.js parsing improves, so reads of an earlier version that failed are read again, once.
-CONTENT_JS_VERSION = 2
+CONTENT_JS_VERSION = 3
 
 
 def stale_content_read(r: dict) -> bool:
-    """A content.js read from before the current parser that it would now get right: not parsed at all, or the
-    store badge ("Google Play") taken as the headline."""
+    """A content.js read from before the current parser that it would now get right: not parsed at all, the
+    store badge ("Google Play") taken as the headline, or (before version 3) a display line with a scheme
+    ("http://www.macpaw.com/") taken as the headline, which moved every later field one slot down."""
     from_js = r.get("preview_kind") == "content_js" or r.get("method") == "content_js"  # older rows: no preview_kind
     return (from_js and (r.get("content_version") or 1) < CONTENT_JS_VERSION
-            and bool(r.get("content_unparsed") or r.get("headline") in _STORE_NAMES))
+            and bool(r.get("content_unparsed") or r.get("headline") in _STORE_NAMES
+                     or _url_like(r.get("headline") or "")))
 
 
 def shown_copy(r: dict | None) -> dict | None:
